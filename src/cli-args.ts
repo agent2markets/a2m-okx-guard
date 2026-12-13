@@ -77,7 +77,7 @@ export function parseProxyInvocation(argv: string[]): ParsedProxyInvocation {
     downstreamArgs = ['-y', '@okx_ai/okx-trade-mcp', ...passthroughOkxArgs];
   } else {
     downstreamCommand = 'npx';
-    downstreamArgs = ['-y', '@okx_ai/okx-trade-mcp', '--profile', 'demo'];
+    downstreamArgs = ['-y', '@okx_ai/okx-trade-mcp'];
   }
 
   return {

@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline/promises';
 import {
   DEFAULT_A2M_ENDPOINT,
   DEFAULT_CREDENTIALS_PATH,
@@ -133,203 +132,124 @@ builder:
 
 export interface SetupWizardOptions {
   mode?: 'control_plane' | 'standalone';
+  offline?: boolean;
+  relogin?: boolean;
   endpoint?: string;
   token?: string;
   preset?: RiskPreset;
   profile?: string;
+  modules?: string;
   mandatePath?: string;
   credentialsPath?: string;
   clients?: McpClientId[];
   allClients?: boolean;
   noClients?: boolean;
-  yes?: boolean;
   noBrowser?: boolean;
 }
 
+/**
+ * Zero-question setup aligned with `@okx_ai/okx-trade-mcp setup`:
+ * 1. Authenticates with A2M via browser OAuth PKCE (reusing any valid session unless --relogin),
+ *    or configures offline standalone mode when `--offline` / `--mode standalone` is passed.
+ * 2. Patches the requested `--client` (or auto-detected installed clients) immediately with
+ *    lossless backups in `~/.a2m/setup-backups.json`.
+ */
 export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<void> {
-  const interactive = !options.yes && Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const rl = interactive
-    ? readline.createInterface({ input: process.stdin, output: process.stdout })
-    : null;
+  const mode: 'control_plane' | 'standalone' =
+    options.offline || options.mode === 'standalone' ? 'standalone' : 'control_plane';
+  const endpoint = (options.endpoint ?? process.env.A2M_API_URL ?? DEFAULT_A2M_ENDPOINT).replace(/\/+$/, '');
+  const credentialsPath = options.credentialsPath ?? DEFAULT_CREDENTIALS_PATH;
+  const preset: RiskPreset = options.preset ?? 'standard';
 
-  const ask = async (prompt: string, fallback: string): Promise<string> => {
-    if (!rl) return fallback;
-    const ans = (await rl.question(prompt)).trim();
-    return ans || fallback;
-  };
+  console.log('\nA2M OKX Guard Setup\n');
 
-  try {
-    console.log('\nA2M OKX Guard Setup — Deterministic Pre-Trade Safety for OKX Agent Trade Kit\n');
-
-    // 1. Detect local OKX profiles (keys stay strictly local)
-    const okxProfiles = detectOkxProfiles();
-    const defaultProfile =
-      options.profile ?? (okxProfiles.includes('demo') ? 'demo' : okxProfiles[0] ?? 'demo');
-    if (okxProfiles.length > 0) {
-      console.log(`✓ Found local ~/.okx/config.toml profiles: ${okxProfiles.join(', ')} (keys stay on your machine)`);
+  // 1. Authenticate (control_plane default) or prepare offline preset
+  if (mode === 'control_plane') {
+    const explicitToken = options.token ?? process.env.A2M_AGENT_TOKEN;
+    if (explicitToken) {
+      saveCredentials(
+        {
+          endpoint,
+          auth_mode: 'token',
+          agent_token: explicitToken,
+          updated_at: new Date().toISOString(),
+        },
+        credentialsPath
+      );
+      console.log(`✓ Saved A2M token (${expandHome(credentialsPath)})`);
     } else {
-      console.log('! No ~/.okx/config.toml detected yet. OKX keys stay local—configure them via OKX ATK when ready.');
-    }
+      const existingCreds = loadCredentials(credentialsPath);
+      const hasValidExisting =
+        !options.relogin &&
+        existingCreds &&
+        existingCreds.endpoint === endpoint &&
+        Boolean(existingCreds.access_token || existingCreds.agent_token);
 
-    // 2. Choose mode
-    let mode: 'control_plane' | 'standalone' = options.mode ?? 'control_plane';
-    if (!options.mode && interactive) {
-      console.log('\nChoose protection mode:');
-      console.log('  1. A2M Control Plane (Recommended — browser login, cloud risk rules, approvals & audit)');
-      console.log('  2. Standalone Local Mode (Offline — zero sign-up, local SQLite & Ed25519 audit)');
-      const choice = await ask('Select [1/2] (default 1): ', '1');
-      mode = choice === '2' ? 'standalone' : 'control_plane';
-    }
-
-    const endpoint = (options.endpoint ?? process.env.A2M_API_URL ?? DEFAULT_A2M_ENDPOINT).replace(/\/+$/, '');
-    const credentialsPath = options.credentialsPath ?? DEFAULT_CREDENTIALS_PATH;
-    let preset: RiskPreset = options.preset ?? 'standard';
-
-    if (mode === 'control_plane') {
-      const explicitToken = options.token ?? process.env.A2M_AGENT_TOKEN;
-      if (explicitToken) {
-        saveCredentials(
-          {
-            endpoint,
-            auth_mode: 'token',
-            agent_token: explicitToken,
-            updated_at: new Date().toISOString(),
+      if (hasValidExisting) {
+        console.log(`✓ Reusing A2M session for ${endpoint} (${expandHome(credentialsPath)})`);
+      } else {
+        console.log(`Opening browser to sign in to A2M (${endpoint})...`);
+        await loginWithOAuth({
+          endpoint,
+          credentialsPath,
+          openBrowser: !options.noBrowser,
+          onAuthorizeUrl: (url) => {
+            console.log(`  ${url}\nWaiting for callback on http://127.0.0.1 ...`);
           },
-          credentialsPath
-        );
-        console.log(`✓ Saved A2M token to ${expandHome(credentialsPath)} (chmod 600)`);
-      } else {
-        const existingCreds = loadCredentials(credentialsPath);
-        let needsLogin = true;
-        if (existingCreds && existingCreds.endpoint === endpoint && (existingCreds.access_token || existingCreds.agent_token)) {
-          if (interactive) {
-            const reuse = await ask(`Found existing A2M credentials for ${endpoint}. Reuse them? [Y/n]: `, 'y');
-            needsLogin = reuse.toLowerCase().startsWith('n');
-          } else {
-            needsLogin = false;
-          }
-        }
-
-        if (needsLogin) {
-          console.log(`\nSigning in to A2M (${endpoint}) via browser OAuth (PKCE)...`);
-          try {
-            await loginWithOAuth({
-              endpoint,
-              credentialsPath,
-              openBrowser: !options.noBrowser,
-              onAuthorizeUrl: (url) => {
-                console.log(`\nIf your browser did not open automatically, visit:\n  ${url}\n`);
-                console.log('Waiting for authorization callback on http://127.0.0.1 ...');
-              },
-            });
-            console.log(`✓ Signed in! OAuth session saved to ${expandHome(credentialsPath)} (auto-refreshes automatically)`);
-          } catch (err) {
-            if (!interactive) throw err;
-            console.log(`\n! Browser OAuth sign-in did not complete: ${(err as Error).message}`);
-            console.log('You can paste an A2M API key from https://app.finaiway.com/api-keys instead (or press Enter to switch to Standalone mode):');
-            const pasted = await ask('A2M API Key: ', '');
-            if (pasted) {
-              saveCredentials(
-                {
-                  endpoint,
-                  auth_mode: 'token',
-                  agent_token: pasted,
-                  updated_at: new Date().toISOString(),
-                },
-                credentialsPath
-              );
-              console.log(`✓ Saved A2M API key to ${expandHome(credentialsPath)}`);
-            } else {
-              mode = 'standalone';
-              console.log('→ Switched to Standalone Local Mode.');
-            }
-          }
-        }
+        });
+        console.log(`✓ Signed in to A2M (auto-refreshing session saved to ${expandHome(credentialsPath)})`);
       }
     }
-
-    if (mode === 'standalone' && !options.preset && interactive) {
-      console.log('\nChoose local risk preset:');
-      console.log(`  1. ${RISK_PRESETS.conservative.label}`);
-      console.log(`  2. ${RISK_PRESETS.standard.label}`);
-      console.log(`  3. ${RISK_PRESETS.pro.label}`);
-      const choice = await ask('Select [1/2/3] (default 2): ', '2');
-      preset = choice === '1' ? 'conservative' : choice === '3' ? 'pro' : 'standard';
-    }
-
-    // 3. Write ~/.a2m/mandate.yaml and ensure local Ed25519 audit signing key exists
-    const mandatePath = expandHome(options.mandatePath ?? '~/.a2m/mandate.yaml');
-    fs.mkdirSync(path.dirname(mandatePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(mandatePath, renderMandateYaml({ mode, endpoint, preset }), { mode: 0o600 });
-    const mandate = loadMandate(mandatePath);
-    const signer = Ed25519Signer.loadOrCreate(mandate.audit.signing_key_path);
-    console.log(`✓ Wrote mandate config: ${mandatePath} (mode=${mode})`);
-    console.log(`✓ Local Ed25519 audit key ready (${signer.keyId})`);
-
-    // 4. Scan and patch MCP clients
-    if (options.noClients) {
-      console.log('\nSkipped MCP client auto-configuration (--no-clients).');
-    } else {
-      const detected = detectMcpClients();
-      let targets: DetectedMcpClient[];
-
-      if (options.clients && options.clients.length > 0) {
-        const wanted = new Set(options.clients);
-        targets = detected.filter((c) => wanted.has(c.id));
-      } else if (options.allClients) {
-        targets = detected.filter((c) => c.exists || c.parentExists);
-      } else {
-        const withOkx = detected.filter((c) => Boolean(c.existingOkxKey));
-        const installed = detected.filter((c) => c.exists || c.parentExists);
-        targets = withOkx.length > 0 ? withOkx : installed;
-      }
-
-      if (targets.length === 0) {
-        console.log('\nNo supported MCP clients (Claude Desktop, Claude Code, Cursor, OpenClaw) were auto-detected.');
-        console.log('Add this single line manually in Claude Code:');
-        console.log(`  claude mcp add okx -- npx -y @a2m-protocol/okx-guard --profile ${defaultProfile}`);
-      } else {
-        console.log('\nDetected MCP clients:');
-        for (const c of targets) {
-          const status = c.alreadyGuarded
-            ? `already guarded (key: "${c.existingOkxKey}")`
-            : c.existingOkxKey
-              ? `found okx-trade-mcp (key: "${c.existingOkxKey}") → will wrap in-place`
-              : c.exists
-                ? 'config found → will add "okx" guarded server'
-                : 'app folder found → will create MCP config';
-          console.log(`  • ${c.label}: ${c.configPath} [${status}]`);
-        }
-
-        let proceed = true;
-        if (interactive) {
-          const confirm = await ask('\nApply A2M Guard to the clients above? (backups saved automatically) [Y/n]: ', 'y');
-          proceed = !confirm.toLowerCase().startsWith('n');
-        }
-
-        if (proceed) {
-          const customMandateFlag = options.mandatePath ? mandatePath : undefined;
-          for (const client of targets) {
-            const res = patchMcpClient({
-              client,
-              defaultProfile,
-              mandatePath: customMandateFlag,
-              backupManifestPath: DEFAULT_BACKUP_MANIFEST_PATH,
-            });
-            console.log(`✓ ${client.label}: ${res.action} "${res.serverKey}" in ${res.configPath}`);
-          }
-          console.log('\nRestart your MCP client(s) to activate A2M pre-trade protection.');
-          console.log('To revert all client configs losslessly at any time, run:');
-          console.log('  npx @a2m-protocol/okx-guard uninstall');
-        }
-      }
-    }
-
-    console.log('\nUseful commands:');
-    console.log('  npx @a2m-protocol/okx-guard status   # check daily limits & kill switch');
-    console.log('  npx @a2m-protocol/okx-guard kill     # emergency halt all new orders');
-    console.log('  npx @a2m-protocol/okx-guard verify   # verify Ed25519 audit chain offline\n');
-  } finally {
-    rl?.close();
+  } else {
+    console.log(`✓ Offline standalone mode (${RISK_PRESETS[preset].label})`);
   }
+
+  // 2. Write ~/.a2m/mandate.yaml and ensure local Ed25519 audit signing key exists
+  const mandatePath = expandHome(options.mandatePath ?? '~/.a2m/mandate.yaml');
+  fs.mkdirSync(path.dirname(mandatePath), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(mandatePath, renderMandateYaml({ mode, endpoint, preset }), { mode: 0o600 });
+  const mandate = loadMandate(mandatePath);
+  Ed25519Signer.loadOrCreate(mandate.audit.signing_key_path);
+
+  // 3. Patch MCP clients immediately (matching okx-trade-mcp zero-prompt ergonomics)
+  if (!options.noClients) {
+    const detected = detectMcpClients();
+    let targets: DetectedMcpClient[];
+
+    if (options.clients && options.clients.length > 0) {
+      const wanted = new Set(options.clients);
+      targets = detected.filter((c) => wanted.has(c.id));
+    } else if (options.allClients) {
+      targets = detected.filter((c) => c.exists || c.parentExists);
+    } else {
+      const withOkx = detected.filter((c) => Boolean(c.existingOkxKey));
+      const installed = detected.filter((c) => c.exists || c.parentExists);
+      targets = withOkx.length > 0 ? withOkx : installed;
+    }
+
+    if (targets.length === 0) {
+      console.log('\nNo MCP clients auto-detected. Run with --client <claude-desktop|cursor|claude-code|windsurf|vscode|openclaw>.');
+    } else {
+      const customMandateFlag = options.mandatePath ? mandatePath : undefined;
+      for (const client of targets) {
+        const res = patchMcpClient({
+          client,
+          profile: options.profile,
+          modules: options.modules,
+          mandatePath: customMandateFlag,
+          backupManifestPath: DEFAULT_BACKUP_MANIFEST_PATH,
+        });
+        console.log(`✓ ${client.label}: ${res.action} "${res.serverKey}" in ${res.configPath}`);
+      }
+    }
+  }
+
+  // 4. Concise OKX credentials reminder (only if missing)
+  const okxProfiles = detectOkxProfiles();
+  if (okxProfiles.length === 0) {
+    console.log('\nNote: ~/.okx/config.toml not found yet. Configure your local OKX API keys via `okx config init` (keys never leave your machine).');
+  }
+
+  console.log('\nRestart your MCP client(s) to activate A2M pre-trade protection.');
+  console.log('Revert anytime: npx @a2m-protocol/okx-guard uninstall\n');
 }

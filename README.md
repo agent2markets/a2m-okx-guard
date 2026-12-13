@@ -6,31 +6,40 @@ Deterministic pre-trade authorization, risk enforcement, human-in-the-loop appro
 
 `@okx_ai/okx-trade-mcp` keeps OKX API keys safely on your machine, but once you disable `--read-only` to trade live, an LLM agent can still breach account limits through stateless order races, resting open orders, hidden leverage changes, fat-finger prices, or prompt-injected skills.
 
-`@a2m-protocol/okx-guard` acts as a drop-in guarded proxy for `okx-trade-mcp` over `stdio`:
+`@a2m-protocol/okx-guard` is a drop-in guarded proxy for `okx-trade-mcp` over `stdio`:
 - **Zero key custody**: `~/.okx/config.toml` and OKX API secrets never leave your machine and are never sent to A2M.
-- **Zero changes to OKX ATK**: All verified read-only tools pass straight through; all OKX flags (`--profile`, `--demo`, `--modules`) forward unchanged.
-- **Browser OAuth PKCE + auto-refresh**: Sign in once with `setup` (or `login`) against `auth.agent2markets.com`—no manual Agent creation or API token copy-pasting.
-- **Direct A2M Control Plane integration (default)**: Fetches live ticker/mark price, positions, and resting open orders (`working_buy_qty` / `working_sell_qty`) locally and sends only the normalized A2M `OrderIntent` + snapshot to your A2M service (`POST /v2/finn/authorize`), then reconciles execution receipts (`POST /v2/finn/execution-reports`).
-- **Offline Standalone mode**: Optional air-gapped local engine with SQLite WAL atomic budget reservations and local Ed25519 hash-chained audit logs.
+- **Zero changes to OKX ATK**: All verified read-only tools pass straight through; all OKX flags (`--profile`, `--demo`, `--live`, `--modules`, `--site`) forward unchanged.
+- **Zero-prompt setup aligned with `okx-trade-mcp`**: Run `setup` once—signs in via browser OAuth (PKCE + auto-refreshing session) and configures your MCP client(s) immediately with lossless backups.
+- **Direct A2M Control Plane integration (default)**: Fetches live ticker/mark price, positions, and resting open orders (`working_buy_qty` / `working_sell_qty`) locally and sends only the normalized A2M `OrderIntent` + snapshot to `POST /v2/finn/authorize`, then reconciles execution receipts via `POST /v2/finn/execution-reports`.
+- **Offline Standalone mode**: Pass `--offline` for an air-gapped local engine with SQLite WAL atomic budget reservations and local Ed25519 hash-chained audit logs.
 - **Fail-closed by default**: Any unknown mutating tool or unreachable authorization server rejects deterministically using official A2M v0.4 codes (`A2M_POSITION_LIMIT`, `A2M_PRICE_COLLAR`, `A2M_LEVERAGE`, `A2M_MAX_ORDER_NOTIONAL`, `A2M_UNSUPPORTED_PRODUCT`).
 
-## Quickstart (30 seconds)
+## Quickstart
 
-### Option 1: One-command interactive setup (Recommended)
+### Option 1: One-command setup (Zero prompts, aligned with OKX)
 
 ```bash
-npx @a2m-protocol/okx-guard setup
+# Auto-detect installed clients (wraps any existing okx-trade-mcp in-place)
+npx -y @a2m-protocol/okx-guard setup
+
+# Or target a specific client (1:1 with `okx-trade-mcp setup --client ...`)
+npx -y @a2m-protocol/okx-guard setup --client cursor
+npx -y @a2m-protocol/okx-guard setup --client claude-desktop --profile demo
+npx -y @a2m-protocol/okx-guard setup --client openclaw
 ```
 
-`setup` automatically:
-1. Checks your local `~/.okx/config.toml` profiles (never reads or uploads your OKX keys).
-2. Signs you in to A2M via browser OAuth (PKCE + auto-refreshing session in `~/.a2m/credentials.json`, chmod `600`)—or configures **Offline Standalone Mode** with zero sign-up.
-3. Detects **Claude Desktop**, **Claude Code**, **Cursor**, and **OpenClaw**, wraps any existing `okx-trade-mcp` config in-place (preserving your `--profile`, `--modules`, and `env`), and saves lossless backups.
+Supported `--client` targets: `claude-desktop`, `claude-code`, `cursor`, `windsurf`, `vscode`, `openclaw`.
 
-To revert all MCP client configs at any time:
+For air-gapped local enforcement without signing in:
 
 ```bash
-npx @a2m-protocol/okx-guard uninstall
+npx -y @a2m-protocol/okx-guard setup --offline
+```
+
+To revert all MCP client configs losslessly at any time:
+
+```bash
+npx -y @a2m-protocol/okx-guard uninstall
 ```
 
 ### Option 2: Let your AI agent install it for you
@@ -44,8 +53,7 @@ Paste this into Claude Code, Cursor, or OpenClaw:
 Replace `@okx_ai/okx-trade-mcp` with `@a2m-protocol/okx-guard`—all OKX flags pass straight through:
 
 ```bash
-# Claude Code
-claude mcp add okx -- npx -y @a2m-protocol/okx-guard --profile demo --modules market,spot,swap,account
+claude mcp add okx -- npx -y @a2m-protocol/okx-guard --modules all
 ```
 
 Or in `claude_desktop_config.json` / `~/.cursor/mcp.json`:
@@ -53,39 +61,30 @@ Or in `claude_desktop_config.json` / `~/.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "okx": {
+    "okx-trade-mcp": {
       "command": "npx",
-      "args": [
-        "-y",
-        "@a2m-protocol/okx-guard",
-        "--profile",
-        "demo",
-        "--modules",
-        "market,spot,swap,account"
-      ]
+      "args": ["-y", "@a2m-protocol/okx-guard", "--modules", "all"]
     }
   }
 }
 ```
 
-*(You can still use `wrap --endpoint ... --token ... -- <custom-command>` or set `A2M_API_URL` / `A2M_AGENT_TOKEN` environment variables if you prefer explicit static tokens or a custom downstream binary.)*
-
 ## Operations & Offline Audit Verification
 
 ```bash
-# Refresh or switch A2M browser login session
-npx @a2m-protocol/okx-guard login
-npx @a2m-protocol/okx-guard logout
+# Re-authenticate or sign out of A2M OAuth session
+npx -y @a2m-protocol/okx-guard login
+npx -y @a2m-protocol/okx-guard logout
 
-# Check daily notional usage, auth state, and kill switch
-npx @a2m-protocol/okx-guard status
+# Check active mode, auth session, and kill switch
+npx -y @a2m-protocol/okx-guard status
 
 # Emergency kill switch (blocks all new orders immediately; cancellations stay allowed)
-npx @a2m-protocol/okx-guard kill
-npx @a2m-protocol/okx-guard unkill
+npx -y @a2m-protocol/okx-guard kill
+npx -y @a2m-protocol/okx-guard unkill
 
 # Verify every Ed25519 SignedDecision and SHA-256 hash-chain link offline
-npx @a2m-protocol/okx-guard verify ~/.a2m/audit/okx.jsonl
+npx -y @a2m-protocol/okx-guard verify ~/.a2m/audit/okx.jsonl
 ```
 
 ## Agent Skill

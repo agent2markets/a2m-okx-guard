@@ -11,33 +11,32 @@ If the user asked you to set up A2M OKX Guard (for example, `set up https://raw.
 
 ## Automated Setup
 
-1. **Choose mode with the user (or default to A2M Control Plane):**
-   - **A2M Control Plane (Recommended)**: Run browser OAuth PKCE sign-in and auto-patch detected MCP clients (`Claude Desktop`, `Claude Code`, `Cursor`, `OpenClaw`):
+1. **Run the zero-prompt setup command:**
+   - **Default (A2M Control Plane — browser OAuth PKCE):**
      ```bash
-     npx -y @a2m-protocol/okx-guard setup --mode control_plane --yes
+     npx -y @a2m-protocol/okx-guard setup
      ```
-     If the browser does not open automatically, show the user the printed `https://auth.agent2markets.com/...` login URL and wait for the callback to complete.
-   - **Offline Standalone Mode (Zero sign-up)**:
+     Or target a specific client (`claude-desktop`, `claude-code`, `cursor`, `windsurf`, `vscode`, `openclaw`):
      ```bash
-     npx -y @a2m-protocol/okx-guard setup --mode standalone --preset standard --yes
+     npx -y @a2m-protocol/okx-guard setup --client cursor
      ```
-   - **With an explicit static A2M API key**: Never echo or commit the key. Pass it via environment variable:
+     If the browser does not open automatically, show the user the printed `https://auth.agent2markets.com/...` URL and wait for the localhost callback.
+   - **Offline Standalone Mode (Zero sign-up):**
      ```bash
-     A2M_AGENT_TOKEN="$A2M_AGENT_TOKEN" npx -y @a2m-protocol/okx-guard setup --mode control_plane --yes
+     npx -y @a2m-protocol/okx-guard setup --offline
+     ```
+   - **With an explicit static A2M API key:** Never echo or commit the key. Pass it via environment variable:
+     ```bash
+     A2M_AGENT_TOKEN="$A2M_AGENT_TOKEN" npx -y @a2m-protocol/okx-guard setup
      ```
 
 2. **Verify installation:**
    ```bash
    npx -y @a2m-protocol/okx-guard status
    ```
-   Confirm `mode`, `auth`, and `kill_switch_active: false`, then remind the user to restart their MCP client (Claude Desktop / Cursor / Claude Code / OpenClaw) so the updated `mcpServers` entry takes effect.
+   Confirm `mode`, `auth`, and `kill_switch_active: false`, then remind the user to restart their MCP client(s) so the updated configuration takes effect.
 
-3. **Manual drop-in command (if the client was not auto-detected):**
-   ```bash
-   claude mcp add okx -- npx -y @a2m-protocol/okx-guard --profile demo --modules market,spot,swap,account
-   ```
-
-4. **Reverting safely:**
+3. **Reverting safely:**
    ```bash
    npx -y @a2m-protocol/okx-guard uninstall
    ```

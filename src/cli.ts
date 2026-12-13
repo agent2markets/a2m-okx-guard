@@ -13,6 +13,7 @@ import { expandHome, loadMandate } from './config/mandate-schema.js';
 import { SqliteBudgetLedger } from './engine/sqlite-ledger.js';
 import { startOkxGuardProxy } from './proxy/mcp-proxy.js';
 import {
+  ALL_CLIENT_IDS,
   DEFAULT_BACKUP_MANIFEST_PATH,
   uninstallMcpClients,
   type McpClientId,
@@ -21,24 +22,27 @@ import { renderMandateYaml, runSetupWizard, type RiskPreset } from './setup/wiza
 import { Ed25519Signer } from './trust/signer.js';
 import { verifyAuditLog } from './trust/verifier.js';
 
-const PACKAGE_VERSION = '1.1.0';
+const PACKAGE_VERSION = '1.1.1';
 
 function printUsage(): void {
   console.error(`@a2m-protocol/okx-guard v${PACKAGE_VERSION} — A2M v0.4 Pre-Trade Safety & Audit Guard for OKX Agent Trade Kit
 
 Quickstart:
-  npx @a2m-protocol/okx-guard setup                     Interactive setup (OAuth login + auto-configure MCP clients)
-  npx @a2m-protocol/okx-guard --profile demo            Drop-in guarded proxy for @okx_ai/okx-trade-mcp
-  npx @a2m-protocol/okx-guard uninstall                 Losslessly restore original MCP client configs
+  npx @a2m-protocol/okx-guard setup [--client <client>] [--profile <name>] [--modules <list>]
+  npx @a2m-protocol/okx-guard [--profile <name>] [--modules <list>]
+  npx @a2m-protocol/okx-guard uninstall
+
+Clients for --client:
+  claude-desktop, claude-code, cursor, windsurf, vscode, openclaw
 
 Commands:
-  setup       Sign in via browser OAuth (or configure offline mode) and patch MCP clients
+  setup       Sign in to A2M (browser OAuth) and configure MCP client(s) in one step (pass --offline for local mode)
   login       Sign in to A2M via browser OAuth PKCE and save auto-refreshing session
-  logout      Remove locally stored A2M OAuth/API credentials
-  uninstall   Restore original MCP client configs from ~/.a2m/setup-backups.json
+  logout      Remove locally stored A2M credentials
+  uninstall   Losslessly restore original MCP client configs
   init        Create ~/.a2m/mandate.yaml and local Ed25519 audit signing key
   wrap        Wrap an explicit downstream command: wrap [flags] -- <command> [args...]
-  status      Show daily notional usage, mode, credentials, and kill-switch state
+  status      Show active mode, auth session, and kill-switch state
   kill        Activate emergency kill switch (blocks new orders immediately)
   unkill      Clear emergency kill switch
   verify      Verify Ed25519 SignedDecision signatures and SHA-256 audit hash chain
@@ -55,6 +59,25 @@ function hasFlag(args: string[], ...names: string[]): boolean {
   return names.some((n) => args.includes(n));
 }
 
+function parseClientFlags(argv: string[]): McpClientId[] | undefined {
+  const validSet = new Set<string>(ALL_CLIENT_IDS);
+  const collected: McpClientId[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    if ((argv[i] === '--client' || argv[i] === '--clients') && argv[i + 1]) {
+      for (const raw of argv[i + 1].split(',')) {
+        const id = raw.trim();
+        if (!id) continue;
+        if (!validSet.has(id)) {
+          throw new Error(`Unknown --client "${id}". Supported: ${ALL_CLIENT_IDS.join(', ')}`);
+        }
+        collected.push(id as McpClientId);
+      }
+      i++;
+    }
+  }
+  return collected.length > 0 ? [...new Set(collected)] : undefined;
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
@@ -69,7 +92,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  // Direct passthrough mode: e.g. `npx @a2m-protocol/okx-guard --profile demo` or piped MCP stdio with no args
+  // Direct passthrough mode: e.g. `npx @a2m-protocol/okx-guard --profile demo` or piped MCP stdio
   if (!cmd || !KNOWN_SUBCOMMANDS.has(cmd)) {
     const parsed = parseProxyInvocation(argv);
     const mandate = resolveRuntimeMandate({
@@ -93,28 +116,22 @@ async function main(): Promise<void> {
     const presetArg = getFlag(argv, '--preset');
     const preset: RiskPreset | undefined =
       presetArg === 'conservative' || presetArg === 'standard' || presetArg === 'pro' ? presetArg : undefined;
-    const clientsRaw = getFlag(argv, '--clients');
-    const clients = clientsRaw
-      ? (clientsRaw
-          .split(',')
-          .map((s) => s.trim())
-          .filter((s): s is McpClientId =>
-            ['claude-desktop', 'claude-code', 'cursor', 'openclaw'].includes(s)
-          ) as McpClientId[])
-      : undefined;
+    const clients = parseClientFlags(argv);
 
     await runSetupWizard({
       mode,
+      offline: hasFlag(argv, '--offline', '--standalone'),
+      relogin: hasFlag(argv, '--relogin'),
       endpoint: getFlag(argv, '--endpoint'),
       token: getFlag(argv, '--token'),
       preset,
       profile: getFlag(argv, '--profile'),
+      modules: getFlag(argv, '--modules'),
       mandatePath: getFlag(argv, '--mandate'),
       credentialsPath: getFlag(argv, '--credentials'),
       clients,
       allClients: hasFlag(argv, '--all-clients'),
       noClients: hasFlag(argv, '--no-clients'),
-      yes: hasFlag(argv, '--yes', '-y'),
       noBrowser: hasFlag(argv, '--no-browser'),
     });
     return;
@@ -123,14 +140,13 @@ async function main(): Promise<void> {
   if (cmd === 'login') {
     const endpoint = getFlag(argv, '--endpoint') ?? process.env.A2M_API_URL ?? DEFAULT_A2M_ENDPOINT;
     const credentialsPath = getFlag(argv, '--credentials') ?? DEFAULT_CREDENTIALS_PATH;
-    console.log(`Signing in to A2M (${endpoint}) via browser OAuth (PKCE)...`);
+    console.log(`Opening browser to sign in to A2M (${endpoint})...`);
     const creds = await loginWithOAuth({
       endpoint,
       credentialsPath,
       openBrowser: !hasFlag(argv, '--no-browser'),
       onAuthorizeUrl: (url) => {
-        console.log(`\nIf your browser did not open automatically, visit:\n  ${url}\n`);
-        console.log('Waiting for callback on http://127.0.0.1 ...');
+        console.log(`  ${url}\nWaiting for callback on http://127.0.0.1 ...`);
       },
     });
     console.log(`✓ Signed in to ${creds.endpoint}. Session saved to ${expandHome(credentialsPath)} (chmod 600).`);
@@ -164,7 +180,7 @@ async function main(): Promise<void> {
     const mandatePath = expandHome(getFlag(argv, '--mandate') ?? '~/.a2m/mandate.yaml');
     const endpoint = getFlag(argv, '--endpoint') ?? process.env.A2M_API_URL ?? DEFAULT_A2M_ENDPOINT;
     const modeArg = getFlag(argv, '--mode');
-    const mode = modeArg === 'standalone' ? 'standalone' : 'control_plane';
+    const mode = modeArg === 'standalone' || hasFlag(argv, '--offline') ? 'standalone' : 'control_plane';
     fs.mkdirSync(path.dirname(mandatePath), { recursive: true, mode: 0o700 });
     if (!fs.existsSync(mandatePath)) {
       fs.writeFileSync(mandatePath, renderMandateYaml({ mode, endpoint, preset: 'standard' }), { mode: 0o600 });
@@ -176,8 +192,6 @@ async function main(): Promise<void> {
     const signer = Ed25519Signer.loadOrCreate(mandate.audit.signing_key_path);
     console.log(`Ed25519 Key ID: ${signer.keyId}`);
     console.log(`Public Key:     ${signer.publicKeyHex}`);
-    console.log(`\nDrop-in MCP command (Claude Code / Cursor / Claude Desktop / OpenClaw):`);
-    console.log(`  npx -y @a2m-protocol/okx-guard --profile demo`);
     return;
   }
 
@@ -213,28 +227,43 @@ async function main(): Promise<void> {
       mandatePath: fs.existsSync(expandHome(mandatePath)) ? mandatePath : undefined,
     });
     const creds = loadCredentials(mandate.control_plane?.credentials_path ?? DEFAULT_CREDENTIALS_PATH);
+    const killActive = fs.existsSync(mandate.audit.kill_switch_path);
+
+    if (mandate.mode === 'control_plane') {
+      console.log(
+        JSON.stringify(
+          {
+            mode: 'control_plane',
+            endpoint: mandate.control_plane?.endpoint,
+            mandate_source: 'a2m_control_plane (manage rules at https://app.finaiway.com/mandates)',
+            auth: creds
+              ? {
+                  mode: creds.auth_mode,
+                  has_refresh_token: Boolean(creds.refresh_token),
+                  expires_at: creds.expires_at ? new Date(creds.expires_at).toISOString() : undefined,
+                }
+              : process.env.A2M_AGENT_TOKEN || mandate.control_plane?.agent_token
+                ? { mode: 'static_token' }
+                : { mode: 'missing' },
+            kill_switch_active: killActive,
+            audit_log: mandate.audit.path,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
     const ledger = new SqliteBudgetLedger(mandate.audit.ledger_path);
     const summary = ledger.getDailySummary(mandate.mandate_id);
     ledger.close();
     console.log(
       JSON.stringify(
         {
+          mode: 'standalone',
           mandate_id: mandate.mandate_id,
-          mode: mandate.mode,
-          endpoint: mandate.mode === 'control_plane' ? mandate.control_plane?.endpoint : undefined,
-          auth:
-            mandate.mode === 'control_plane'
-              ? creds
-                ? {
-                    mode: creds.auth_mode,
-                    has_refresh_token: Boolean(creds.refresh_token),
-                    expires_at: creds.expires_at ? new Date(creds.expires_at).toISOString() : undefined,
-                  }
-                : process.env.A2M_AGENT_TOKEN || mandate.control_plane?.agent_token
-                  ? { mode: 'static_token' }
-                  : { mode: 'missing' }
-              : 'local_ed25519',
-          kill_switch_active: fs.existsSync(mandate.audit.kill_switch_path),
+          kill_switch_active: killActive,
           daily_notional_used_usd: summary.usedDailyNotionalUsd,
           daily_notional_cap_usd: mandate.limits.max_daily_notional_usd,
           orders_last_minute: summary.activeOrdersLastMinute,

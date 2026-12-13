@@ -268,6 +268,13 @@ describe('MCP client auto-detection, wrapping, and lossless uninstall', () => {
     const claudeCodePath = path.join(fakeHome, '.claude.json');
     fs.writeFileSync(claudeCodePath, JSON.stringify({ mcpServers: {} }, null, 2));
 
+    // Seed OpenClaw (~/.openclaw/openclaw.json) using its strict nested mcp.servers schema
+    const openclawDir = path.join(fakeHome, '.openclaw');
+    fs.mkdirSync(openclawDir, { recursive: true });
+    const openclawPath = path.join(openclawDir, 'openclaw.json');
+    const originalOpenclaw = { agents: {}, gateway: {}, meta: { lastTouchedVersion: '2026.5.20' } };
+    fs.writeFileSync(openclawPath, JSON.stringify(originalOpenclaw, null, 2));
+
     // Seed ~/.okx/config.toml to test profile name detection
     fs.mkdirSync(path.join(fakeHome, '.okx'), { recursive: true });
     fs.writeFileSync(
@@ -279,17 +286,21 @@ describe('MCP client auto-detection, wrapping, and lossless uninstall', () => {
     const detected = detectMcpClients(fakeHome, 'darwin');
     const cursor = detected.find((c) => c.id === 'cursor')!;
     const claudeCode = detected.find((c) => c.id === 'claude-code')!;
+    const openclaw = detected.find((c) => c.id === 'openclaw')!;
 
     expect(cursor.existingOkxKey).toBe('okx-trade');
     expect(cursor.alreadyGuarded).toBe(false);
     expect(claudeCode.exists).toBe(true);
     expect(claudeCode.existingOkxKey).toBeUndefined();
+    expect(openclaw.serversKeyPath).toEqual(['mcp', 'servers']);
 
-    // Patch both clients
+    // Patch all three clients (no --profile passed to claudeCode/openclaw -> respects OKX default_profile)
     const r1 = patchMcpClient({ client: cursor, backupManifestPath: manifestPath });
-    const r2 = patchMcpClient({ client: claudeCode, defaultProfile: 'demo', backupManifestPath: manifestPath });
+    const r2 = patchMcpClient({ client: claudeCode, backupManifestPath: manifestPath });
+    const r3 = patchMcpClient({ client: openclaw, backupManifestPath: manifestPath });
     expect(r1.action).toBe('wrapped');
     expect(r2.action).toBe('added');
+    expect(r3.action).toBe('added');
 
     const patchedCursor = JSON.parse(fs.readFileSync(cursorPath, 'utf8'));
     expect(patchedCursor.mcpServers.github).toEqual(originalCursor.mcpServers.github);
@@ -300,16 +311,24 @@ describe('MCP client auto-detection, wrapping, and lossless uninstall', () => {
     });
 
     const patchedClaude = JSON.parse(fs.readFileSync(claudeCodePath, 'utf8'));
-    expect(patchedClaude.mcpServers.okx).toEqual({
+    expect(patchedClaude.mcpServers['okx-trade-mcp']).toEqual({
       command: 'npx',
-      args: ['-y', '@a2m-protocol/okx-guard', '--profile', 'demo', '--modules', 'market,spot,swap,account'],
+      args: ['-y', '@a2m-protocol/okx-guard', '--modules', 'all'],
     });
 
-    // Uninstall must restore exact original Cursor entry and remove added Claude Code entry
+    const patchedOpenclaw = JSON.parse(fs.readFileSync(openclawPath, 'utf8'));
+    expect(patchedOpenclaw.mcpServers).toBeUndefined();
+    expect(patchedOpenclaw.mcp.servers['okx-trade-mcp']).toEqual({
+      command: 'npx',
+      args: ['-y', '@a2m-protocol/okx-guard', '--modules', 'all'],
+    });
+
+    // Uninstall must restore exact original Cursor entry and remove added entries in Claude Code & OpenClaw
     const uninstalled = uninstallMcpClients(manifestPath);
-    expect(uninstalled.restored).toHaveLength(2);
+    expect(uninstalled.restored).toHaveLength(3);
     expect(JSON.parse(fs.readFileSync(cursorPath, 'utf8'))).toEqual(originalCursor);
     expect(JSON.parse(fs.readFileSync(claudeCodePath, 'utf8'))).toEqual({ mcpServers: {} });
+    expect(JSON.parse(fs.readFileSync(openclawPath, 'utf8')).mcp.servers).toEqual({});
   });
 });
 

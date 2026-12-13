@@ -3,9 +3,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from '../config/mandate-schema.js';
 
-export type McpClientId = 'claude-desktop' | 'claude-code' | 'cursor' | 'openclaw';
+export type McpClientId =
+  | 'claude-desktop'
+  | 'claude-code'
+  | 'cursor'
+  | 'windsurf'
+  | 'vscode'
+  | 'openclaw';
+
+export const ALL_CLIENT_IDS: readonly McpClientId[] = [
+  'claude-desktop',
+  'claude-code',
+  'cursor',
+  'windsurf',
+  'vscode',
+  'openclaw',
+] as const;
 
 export interface McpServerEntry {
+  type?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -17,6 +33,7 @@ export interface DetectedMcpClient {
   id: McpClientId;
   label: string;
   configPath: string;
+  serversKeyPath: ['mcpServers'] | ['mcp', 'servers'];
   exists: boolean;
   parentExists: boolean;
   existingOkxKey?: string;
@@ -27,6 +44,7 @@ export interface DetectedMcpClient {
 export interface BackupEntry {
   clientId: McpClientId;
   configPath: string;
+  serversKeyPath?: ['mcpServers'] | ['mcp', 'servers'];
   serverKey: string;
   created: boolean;
   previousEntry?: McpServerEntry;
@@ -40,10 +58,50 @@ export interface BackupManifest {
 
 export const DEFAULT_BACKUP_MANIFEST_PATH = '~/.a2m/setup-backups.json';
 
+function getServersContainer(
+  doc: Record<string, unknown>,
+  keyPath: ['mcpServers'] | ['mcp', 'servers'],
+  create = false
+): Record<string, McpServerEntry> | undefined {
+  if (keyPath.length === 1) {
+    const existing = doc.mcpServers;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+      return existing as Record<string, McpServerEntry>;
+    }
+    if (!create) return undefined;
+    const fresh: Record<string, McpServerEntry> = {};
+    doc.mcpServers = fresh;
+    return fresh;
+  }
+
+  // Nested path: ["mcp", "servers"] (used by OpenClaw openclaw.json)
+  let parent = doc.mcp;
+  if (!parent || typeof parent !== 'object' || Array.isArray(parent)) {
+    if (!create) return undefined;
+    parent = {};
+    doc.mcp = parent;
+  }
+  const parentObj = parent as Record<string, unknown>;
+  const existing = parentObj.servers;
+  if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+    return existing as Record<string, McpServerEntry>;
+  }
+  if (!create) return undefined;
+  const fresh: Record<string, McpServerEntry> = {};
+  parentObj.servers = fresh;
+  return fresh;
+}
+
 export function getClientConfigCandidates(
   homeDir: string = os.homedir(),
-  platform: NodeJS.Platform = process.platform
-): Array<{ id: McpClientId; label: string; configPath: string }> {
+  platform: NodeJS.Platform = process.platform,
+  cwd: string = process.cwd()
+): Array<{
+  id: McpClientId;
+  label: string;
+  configPath: string;
+  serversKeyPath: ['mcpServers'] | ['mcp', 'servers'];
+}> {
   let claudeDesktopPath: string;
   if (platform === 'darwin') {
     claudeDesktopPath = path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
@@ -51,18 +109,50 @@ export function getClientConfigCandidates(
     const appData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
     claudeDesktopPath = path.join(appData, 'Claude', 'claude_desktop_config.json');
   } else {
-    claudeDesktopPath = path.join(homeDir, '.config', 'Claude', 'claude_desktop_config.json');
+    claudeDesktopPath = path.join(
+      process.env.XDG_CONFIG_HOME ?? path.join(homeDir, '.config'),
+      'Claude',
+      'claude_desktop_config.json'
+    );
   }
 
-  const openclawPrimary = path.join(homeDir, '.openclaw', 'openclaw.json');
-  const openclawFallback = path.join(homeDir, '.openclaw', 'mcp.json');
-  const openclawPath = fs.existsSync(openclawPrimary) ? openclawPrimary : openclawFallback;
-
   return [
-    { id: 'claude-desktop', label: 'Claude Desktop', configPath: claudeDesktopPath },
-    { id: 'claude-code', label: 'Claude Code', configPath: path.join(homeDir, '.claude.json') },
-    { id: 'cursor', label: 'Cursor', configPath: path.join(homeDir, '.cursor', 'mcp.json') },
-    { id: 'openclaw', label: 'OpenClaw', configPath: openclawPath },
+    {
+      id: 'claude-desktop',
+      label: 'Claude Desktop',
+      configPath: claudeDesktopPath,
+      serversKeyPath: ['mcpServers'],
+    },
+    {
+      id: 'claude-code',
+      label: 'Claude Code',
+      configPath: path.join(homeDir, '.claude.json'),
+      serversKeyPath: ['mcpServers'],
+    },
+    {
+      id: 'cursor',
+      label: 'Cursor',
+      configPath: path.join(homeDir, '.cursor', 'mcp.json'),
+      serversKeyPath: ['mcpServers'],
+    },
+    {
+      id: 'windsurf',
+      label: 'Windsurf',
+      configPath: path.join(homeDir, '.codeium', 'windsurf', 'mcp_config.json'),
+      serversKeyPath: ['mcpServers'],
+    },
+    {
+      id: 'vscode',
+      label: 'VS Code',
+      configPath: path.join(cwd, '.mcp.json'),
+      serversKeyPath: ['mcpServers'],
+    },
+    {
+      id: 'openclaw',
+      label: 'OpenClaw',
+      configPath: path.join(homeDir, '.openclaw', 'openclaw.json'),
+      serversKeyPath: ['mcp', 'servers'],
+    },
   ];
 }
 
@@ -78,12 +168,16 @@ export function isOkxTradeMcpEntry(entry: McpServerEntry): boolean {
 
 export function extractOkxFlagsFromEntry(entry: McpServerEntry): string[] {
   const args = entry.args ?? [];
-  // If already wrapped with `-- npx @okx_ai/okx-trade-mcp ...`, take args after okx-trade-mcp
+  // Direct binary invocation: command="okx-trade-mcp", args=["--profile", "demo", ...]
+  if ((entry.command ?? '').includes('okx-trade-mcp')) {
+    return args.slice();
+  }
+  // Wrapped via npx: args=["-y", "@okx_ai/okx-trade-mcp", "--profile", "demo", ...]
   const okxIdx = args.findIndex((a) => a.includes('okx-trade-mcp'));
   if (okxIdx >= 0) {
     return args.slice(okxIdx + 1);
   }
-  // If already using simplified `@a2m-protocol/okx-guard --profile ...`
+  // Already guarded via `@a2m-protocol/okx-guard`
   const guardIdx = args.findIndex((a) => a.includes('okx-guard'));
   if (guardIdx >= 0) {
     const rest = args.slice(guardIdx + 1);
@@ -115,14 +209,16 @@ function readJsonFile(filePath: string): Record<string, unknown> {
 
 export function detectMcpClients(
   homeDir: string = os.homedir(),
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  cwd: string = process.cwd()
 ): DetectedMcpClient[] {
-  const candidates = getClientConfigCandidates(homeDir, platform);
+  const candidates = getClientConfigCandidates(homeDir, platform, cwd);
   const results: DetectedMcpClient[] = [];
 
   for (const c of candidates) {
     const exists = fs.existsSync(c.configPath);
-    const parentExists = fs.existsSync(path.dirname(c.configPath));
+    // For project-local vscode (.mcp.json), only treat as auto-detected when .mcp.json already exists.
+    const parentExists = c.id === 'vscode' ? exists : fs.existsSync(path.dirname(c.configPath));
     let existingOkxKey: string | undefined;
     let existingOkxEntry: McpServerEntry | undefined;
     let alreadyGuarded = false;
@@ -130,8 +226,8 @@ export function detectMcpClients(
     if (exists) {
       try {
         const doc = readJsonFile(c.configPath);
-        const servers = (doc.mcpServers ?? {}) as Record<string, McpServerEntry>;
-        if (servers && typeof servers === 'object') {
+        const servers = getServersContainer(doc, c.serversKeyPath, false);
+        if (servers) {
           for (const [key, entry] of Object.entries(servers)) {
             if (!entry || typeof entry !== 'object') continue;
             if (isGuardEntry(entry)) {
@@ -156,6 +252,7 @@ export function detectMcpClients(
       id: c.id,
       label: c.label,
       configPath: c.configPath,
+      serversKeyPath: c.serversKeyPath,
       exists,
       parentExists,
       existingOkxKey,
@@ -187,28 +284,36 @@ export function saveBackupManifest(manifest: BackupManifest, manifestPath: strin
 
 export interface PatchClientOptions {
   client: DetectedMcpClient;
-  defaultProfile?: string;
-  defaultModules?: string;
+  profile?: string;
+  modules?: string;
   mandatePath?: string;
   backupManifestPath?: string;
 }
 
+/**
+ * Aligns with `@okx_ai/okx-trade-mcp`:
+ * - When wrapping an existing OKX entry, preserves its exact flags & env.
+ * - When adding fresh, only passes `--profile` if explicitly specified (otherwise lets
+ *   `okx-trade-mcp` read `default_profile` from `~/.okx/config.toml`), and defaults `--modules` to `all`.
+ */
 export function buildGuardedMcpEntry(params: {
+  clientId?: McpClientId;
   existingEntry?: McpServerEntry;
-  defaultProfile?: string;
-  defaultModules?: string;
+  profile?: string;
+  modules?: string;
   mandatePath?: string;
 }): McpServerEntry {
   const extracted = params.existingEntry ? extractOkxFlagsFromEntry(params.existingEntry) : [];
-  const okxFlags =
-    extracted.length > 0
-      ? extracted
-      : [
-          '--profile',
-          params.defaultProfile ?? 'demo',
-          '--modules',
-          params.defaultModules ?? 'market,spot,swap,account',
-        ];
+  let okxFlags: string[];
+  if (extracted.length > 0 && !params.profile && !params.modules) {
+    okxFlags = extracted;
+  } else {
+    okxFlags = [];
+    if (params.profile) {
+      okxFlags.push('--profile', params.profile);
+    }
+    okxFlags.push('--modules', params.modules ?? 'all');
+  }
 
   const args = ['-y', '@a2m-protocol/okx-guard'];
   if (params.mandatePath) {
@@ -216,10 +321,10 @@ export function buildGuardedMcpEntry(params: {
   }
   args.push(...okxFlags);
 
-  const entry: McpServerEntry = {
-    command: 'npx',
-    args,
-  };
+  const entry: McpServerEntry =
+    params.clientId === 'vscode'
+      ? { type: 'stdio', command: 'npx', args }
+      : { command: 'npx', args };
 
   if (params.existingEntry?.env && Object.keys(params.existingEntry.env).length > 0) {
     entry.env = { ...params.existingEntry.env };
@@ -228,7 +333,9 @@ export function buildGuardedMcpEntry(params: {
   return entry;
 }
 
-export function patchMcpClient(options: PatchClientOptions): { serverKey: string; configPath: string; action: 'wrapped' | 'added' | 'updated' } {
+export function patchMcpClient(
+  options: PatchClientOptions
+): { serverKey: string; configPath: string; action: 'wrapped' | 'added' | 'updated' } {
   const { client } = options;
   const manifestPath = options.backupManifestPath ?? DEFAULT_BACKUP_MANIFEST_PATH;
 
@@ -242,16 +349,12 @@ export function patchMcpClient(options: PatchClientOptions): { serverKey: string
     }
   }
 
-  const servers =
-    doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
-      ? ({ ...(doc.mcpServers as Record<string, McpServerEntry>) } as Record<string, McpServerEntry>)
-      : {};
-
-  const serverKey = client.existingOkxKey ?? 'okx';
+  const servers = getServersContainer(doc, client.serversKeyPath, true)!;
+  const defaultKey = options.profile ? `okx-trade-mcp-${options.profile}` : 'okx-trade-mcp';
+  const serverKey = client.existingOkxKey ?? defaultKey;
   const previousEntry = servers[serverKey];
   const created = previousEntry === undefined;
 
-  // Record original state in backup manifest only if we haven't already backed up this config+key
   const manifest = loadBackupManifest(manifestPath);
   const alreadyBackedUp = manifest.entries.some(
     (e) => e.configPath === client.configPath && e.serverKey === serverKey
@@ -260,6 +363,7 @@ export function patchMcpClient(options: PatchClientOptions): { serverKey: string
     manifest.entries.push({
       clientId: client.id,
       configPath: client.configPath,
+      serversKeyPath: client.serversKeyPath,
       serverKey,
       created,
       previousEntry: previousEntry ? structuredClone(previousEntry) : undefined,
@@ -269,13 +373,13 @@ export function patchMcpClient(options: PatchClientOptions): { serverKey: string
   }
 
   servers[serverKey] = buildGuardedMcpEntry({
+    clientId: client.id,
     existingEntry: previousEntry,
-    defaultProfile: options.defaultProfile,
-    defaultModules: options.defaultModules,
+    profile: options.profile,
+    modules: options.modules,
     mandatePath: options.mandatePath,
   });
 
-  doc.mcpServers = servers;
   fs.writeFileSync(client.configPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
 
   const action = created ? 'added' : client.alreadyGuarded ? 'updated' : 'wrapped';
@@ -300,30 +404,28 @@ export function uninstallMcpClients(manifestPath: string = DEFAULT_BACKUP_MANIFE
     }
     try {
       const doc = readJsonFile(entry.configPath);
-      const servers =
-        doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
-          ? ({ ...(doc.mcpServers as Record<string, McpServerEntry>) } as Record<string, McpServerEntry>)
-          : {};
-
-      if (entry.created) {
-        delete servers[entry.serverKey];
-        restored.push({
-          clientId: entry.clientId,
-          configPath: entry.configPath,
-          serverKey: entry.serverKey,
-          action: 'removed',
-        });
-      } else if (entry.previousEntry) {
-        servers[entry.serverKey] = entry.previousEntry;
-        restored.push({
-          clientId: entry.clientId,
-          configPath: entry.configPath,
-          serverKey: entry.serverKey,
-          action: 'restored',
-        });
+      const keyPath: ['mcpServers'] | ['mcp', 'servers'] =
+        entry.serversKeyPath ?? (entry.clientId === 'openclaw' ? ['mcp', 'servers'] : ['mcpServers']);
+      const servers = getServersContainer(doc, keyPath, false);
+      if (servers) {
+        if (entry.created) {
+          delete servers[entry.serverKey];
+          restored.push({
+            clientId: entry.clientId,
+            configPath: entry.configPath,
+            serverKey: entry.serverKey,
+            action: 'removed',
+          });
+        } else if (entry.previousEntry) {
+          servers[entry.serverKey] = entry.previousEntry;
+          restored.push({
+            clientId: entry.clientId,
+            configPath: entry.configPath,
+            serverKey: entry.serverKey,
+            action: 'restored',
+          });
+        }
       }
-
-      doc.mcpServers = servers;
       fs.writeFileSync(entry.configPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
     } catch (err) {
       skipped.push({ configPath: entry.configPath, reason: (err as Error).message });
