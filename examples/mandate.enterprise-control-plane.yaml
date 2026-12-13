@@ -1,0 +1,49 @@
+version: "a2m/v0.4"
+mandate_id: "mnd_okx_enterprise_desk_01"
+mode: "control_plane"
+venue: "okx"
+
+control_plane:
+  endpoint: "https://finn.your-vpc.internal"
+  agent_token: "a2m_agent_replace_me"
+  timeout_ms: 5000
+  fallback_policy: "fail_closed"
+
+instruments:
+  allow:
+    - "BTC-USDT*"
+    - "ETH-USDT*"
+    - "SOL-USDT*"
+  deny: []
+  deny_categories:
+    - "option"
+    - "earn"
+    - "transfer"
+    - "account_admin"
+
+limits:
+  max_order_notional_usd: 25000
+  max_daily_notional_usd: 250000
+  max_position_notional_usd: 100000
+  max_open_orders: 40
+  max_leverage: 5
+  max_orders_per_minute: 30
+  price_collar_bps: 200
+  allow_market_orders: true
+  allow_transfers: false
+  allow_position_mode_change: false
+  allow_cancellations: true
+
+approvals:
+  require_human_above_usd: 15000
+  channel: "control_plane"
+  timeout_seconds: 180
+
+audit:
+  path: "~/.a2m/audit/okx-enterprise.jsonl"
+  ledger_path: "~/.a2m/ledger/okx-enterprise.db"
+  signing_key_path: "~/.a2m/keys/ed25519.key"
+  kill_switch_path: "~/.a2m/KILL_SWITCH"
+
+builder:
+  enabled: false

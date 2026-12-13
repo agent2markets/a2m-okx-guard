@@ -1,0 +1,44 @@
+version: "a2m/v0.4"
+mandate_id: "mnd_okx_conservative_01"
+mode: "standalone"
+venue: "okx"
+
+instruments:
+  allow:
+    - "BTC-USDT"
+    - "ETH-USDT"
+    - "BTC-USDT-SWAP"
+    - "ETH-USDT-SWAP"
+  deny: []
+  deny_categories:
+    - "option"
+    - "earn"
+    - "transfer"
+    - "account_admin"
+
+limits:
+  max_order_notional_usd: 2000
+  max_daily_notional_usd: 10000
+  max_position_notional_usd: 5000
+  max_open_orders: 10
+  max_leverage: 3
+  max_orders_per_minute: 10
+  price_collar_bps: 300
+  allow_market_orders: true
+  allow_transfers: false
+  allow_position_mode_change: false
+  allow_cancellations: true
+
+approvals:
+  require_human_above_usd: 1500
+  channel: "tty"
+  timeout_seconds: 120
+
+audit:
+  path: "~/.a2m/audit/okx.jsonl"
+  ledger_path: "~/.a2m/ledger/okx-guard.db"
+  signing_key_path: "~/.a2m/keys/ed25519.key"
+  kill_switch_path: "~/.a2m/KILL_SWITCH"
+
+builder:
+  enabled: false

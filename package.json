@@ -1,0 +1,71 @@
+{
+  "name": "@a2m/okx-guard",
+  "version": "1.0.0",
+  "description": "A2M v0.4 deterministic pre-trade safety, mandate enforcement, human approval, and Ed25519 audit guard for OKX Agent Trade Kit (okx-trade-mcp).",
+  "license": "Apache-2.0",
+  "author": "Agent-to-Markets (A2M)",
+  "homepage": "https://a2m.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agent2markets/a2m-okx-guard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/agent2markets/a2m-okx-guard/issues"
+  },
+  "type": "module",
+  "bin": {
+    "a2m-okx-guard": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "@noble/ed25519": "^2.2.3",
+    "better-sqlite3": "^12.4.1",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@okx_ai/okx-trade-mcp": "^1.5.2",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  },
+  "keywords": [
+    "a2m",
+    "agent-to-markets",
+    "okx",
+    "okx-trade-mcp",
+    "mcp",
+    "ai-agent",
+    "pre-trade-risk",
+    "trading-safety",
+    "ed25519",
+    "audit"
+  ]
+}
