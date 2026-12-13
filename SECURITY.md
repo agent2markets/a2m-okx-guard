@@ -2,9 +2,9 @@
 
 ## Architectural Guarantee
 
-`@a2m/okx-guard` is designed around **zero key custody** and **fail-closed enforcement**:
+`@a2m-protocol/okx-guard` is designed around **zero key custody** and **fail-closed enforcement**:
 
-- OKX API keys, secrets, and passphrases remain exclusively with the local downstream `@okx_ai/okx-trade-mcp` process (`~/.okx/config.toml` or local environment variables) and are never read or transmitted by `@a2m/okx-guard`.
+- OKX API keys, secrets, and passphrases remain exclusively with the local downstream `@okx_ai/okx-trade-mcp` process (`~/.okx/config.toml` or local environment variables) and are never read or transmitted by `@a2m-protocol/okx-guard`.
 - Any unmapped or unknown tool exposed by a downstream MCP server is denied by default (`A2M_UNSUPPORTED_PRODUCT`).
 - If a configured A2M Control Plane is unreachable or a live reference price cannot be obtained when a price collar is enabled, write orders fail closed.
 

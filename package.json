@@ -1,5 +1,5 @@
 {
-  "name": "@a2m/okx-guard",
+  "name": "@a2m-protocol/okx-guard",
   "version": "1.0.0",
   "description": "A2M v0.4 deterministic pre-trade safety, mandate enforcement, human approval, and Ed25519 audit guard for OKX Agent Trade Kit (okx-trade-mcp).",
   "license": "Apache-2.0",

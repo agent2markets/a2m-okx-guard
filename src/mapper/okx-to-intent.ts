@@ -131,7 +131,7 @@ export function formatGuardRejectionForMcp(signed: SignedDecision): {
   const d = signed.decision;
   const payload = {
     ok: false,
-    guard: '@a2m/okx-guard',
+    guard: '@a2m-protocol/okx-guard',
     protocol: 'a2m/v0.4',
     verdict: d.verdict,
     code: d.code,

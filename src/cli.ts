@@ -59,7 +59,7 @@ builder:
 `;
 
 function printUsage(): void {
-  console.error(`@a2m/okx-guard — A2M v0.4 Pre-Trade Safety & Audit Guard for OKX Agent Trade Kit
+  console.error(`@a2m-protocol/okx-guard — A2M v0.4 Pre-Trade Safety & Audit Guard for OKX Agent Trade Kit
 
 Usage:
   a2m-okx-guard init [--mandate ~/.a2m/mandate.yaml]
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
             'okx-a2m-guarded': {
               command: 'npx',
               args: [
-                '@a2m/okx-guard',
+                '@a2m-protocol/okx-guard',
                 'wrap',
                 '--mandate',
                 mandatePath,

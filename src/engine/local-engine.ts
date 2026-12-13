@@ -199,7 +199,7 @@ export class LocalGuardEngine implements GuardEngine {
       ...base,
       verdict: 'ACCEPT',
       reservation_id: reservationId,
-      message: 'Approved by @a2m/okx-guard standalone engine',
+      message: 'Approved by @a2m-protocol/okx-guard standalone engine',
       rule_checks: checks,
     });
 

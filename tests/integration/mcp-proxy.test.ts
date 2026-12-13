@@ -203,7 +203,7 @@ audit:
       expect(names.length).toBeGreaterThan(10);
 
       // Live fat-finger order: $1,500 notional (< $2,000 cap) at px=$150,000 vs real OKX BTC-USDT price
-      // MUST be caught by @a2m/okx-guard BEFORE reaching okx-trade-mcp:
+      // MUST be caught by @a2m-protocol/okx-guard BEFORE reaching okx-trade-mcp:
       // - A2M_PRICE_COLLAR when live OKX market data is reachable
       // - A2M_STALE_PRICE (fail-closed!) if CI runner IP is geo-blocked by www.okx.com
       const fatFinger = await client.callTool({
@@ -216,7 +216,7 @@ audit:
         code: string;
         reference_price?: number;
       };
-      expect(parsed.guard).toBe('@a2m/okx-guard');
+      expect(parsed.guard).toBe('@a2m-protocol/okx-guard');
       if (process.env.CI) {
         expect(['A2M_PRICE_COLLAR', 'A2M_STALE_PRICE']).toContain(parsed.code);
       } else {
