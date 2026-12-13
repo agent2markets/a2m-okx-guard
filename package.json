@@ -1,20 +1,20 @@
 {
   "name": "@a2m-protocol/okx-guard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A2M v0.4 deterministic pre-trade safety, mandate enforcement, human approval, and Ed25519 audit guard for OKX Agent Trade Kit (okx-trade-mcp).",
   "license": "Apache-2.0",
   "author": "Agent-to-Markets (A2M)",
   "homepage": "https://a2m.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/agent2markets/a2m-okx-guard.git"
+    "url": "git+https://github.com/agent2markets/a2m-okx-guard.git"
   },
   "bugs": {
     "url": "https://github.com/agent2markets/a2m-okx-guard/issues"
   },
   "type": "module",
   "bin": {
-    "a2m-okx-guard": "./dist/cli.js"
+    "a2m-okx-guard": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

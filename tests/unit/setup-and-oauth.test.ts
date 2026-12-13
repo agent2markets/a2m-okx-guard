@@ -1,0 +1,373 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadCredentials, saveCredentials } from '../../src/auth/credentials.js';
+import { BearerTokenProvider, loginWithOAuth } from '../../src/auth/oauth.js';
+import { parseProxyInvocation, resolveRuntimeMandate } from '../../src/cli-args.js';
+import { MandateSchema } from '../../src/config/mandate-schema.js';
+import { RemoteGuardEngine } from '../../src/engine/remote-engine.js';
+import {
+  detectMcpClients,
+  patchMcpClient,
+  uninstallMcpClients,
+} from '../../src/setup/clients.js';
+import { detectOkxProfiles } from '../../src/setup/wizard.js';
+
+const tmpDirs: string[] = [];
+
+function mkTmpDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'a2m-okx-guard-v11-'));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const d of tmpDirs.splice(0)) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe('OAuth PKCE + DCR login and automatic refresh', () => {
+  it('completes discovery, dynamic client registration, PKCE exchange, and auto-refresh on 401', async () => {
+    const dir = mkTmpDir();
+    const credsPath = path.join(dir, 'credentials.json');
+
+    let registeredRedirect = '';
+    let issuedCodeChallenge = '';
+    let refreshCount = 0;
+    let authorizeCalls = 0;
+    let serverUrl = '';
+
+    const mockServer = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', serverUrl);
+      const readBody = async () =>
+        await new Promise<string>((resolve) => {
+          const chunks: Buffer[] = [];
+          req.on('data', (c: Buffer) => chunks.push(c));
+          req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        });
+
+      if (url.pathname === '/.well-known/oauth-protected-resource') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            resource: `${serverUrl}/mcp`,
+            authorization_servers: [`${serverUrl}/api/auth`],
+          })
+        );
+        return;
+      }
+      if (url.pathname === '/.well-known/oauth-authorization-server/api/auth') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            issuer: `${serverUrl}/api/auth`,
+            authorization_endpoint: `${serverUrl}/api/auth/oauth2/authorize`,
+            token_endpoint: `${serverUrl}/api/auth/oauth2/token`,
+            registration_endpoint: `${serverUrl}/api/auth/oauth2/register`,
+          })
+        );
+        return;
+      }
+      if (url.pathname === '/api/auth/oauth2/register' && req.method === 'POST') {
+        const body = JSON.parse(await readBody()) as {
+          redirect_uris: string[];
+          token_endpoint_auth_method: string;
+        };
+        expect(body.token_endpoint_auth_method).toBe('none');
+        registeredRedirect = body.redirect_uris[0];
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ client_id: 'cli_dyn_test_123' }));
+        return;
+      }
+      if (url.pathname === '/api/auth/oauth2/token' && req.method === 'POST') {
+        const params = new URLSearchParams(await readBody());
+        const grantType = params.get('grant_type');
+        if (grantType === 'authorization_code') {
+          const verifier = params.get('code_verifier') ?? '';
+          const expectedChallenge = crypto
+            .createHash('sha256')
+            .update(verifier)
+            .digest('base64')
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/g, '');
+          expect(expectedChallenge).toBe(issuedCodeChallenge);
+          expect(params.get('client_id')).toBe('cli_dyn_test_123');
+          expect(params.get('redirect_uri')).toBe(registeredRedirect);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: 'jwt.initial.token',
+              refresh_token: 'rt_initial_1',
+              expires_in: 3600,
+            })
+          );
+          return;
+        }
+        if (grantType === 'refresh_token') {
+          refreshCount++;
+          expect(params.get('refresh_token')).toBe('rt_initial_1');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              access_token: 'jwt.refreshed.token',
+              refresh_token: 'rt_rotated_2',
+              expires_in: 3600,
+            })
+          );
+          return;
+        }
+      }
+      if (url.pathname === '/v2/finn/authorize' && req.method === 'POST') {
+        authorizeCalls++;
+        if (req.headers.authorization === 'Bearer jwt.initial.token') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'token expired' } }));
+          return;
+        }
+        expect(req.headers.authorization).toBe('Bearer jwt.refreshed.token');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ACCEPT',
+            decision: {
+              decision: {
+                decision_id: 'dec_refreshed_ok',
+                verdict: 'ACCEPT',
+                mandate_id: 'mnd_srv_1',
+                client_order_id: 'cl_1',
+                account_key: { venue: 'okx', environment: 'demo', account_ref: 'ext:okx' },
+              },
+              signature: 'sig',
+            },
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+    const port = (mockServer.address() as AddressInfo).port;
+    serverUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const creds = await loginWithOAuth({
+        endpoint: serverUrl,
+        credentialsPath: credsPath,
+        openBrowser: false,
+        onAuthorizeUrl: (authorizeUrl) => {
+          // Simulate the user completing browser sign-in and auth server redirecting back to 127.0.0.1 callback
+          const parsed = new URL(authorizeUrl);
+          issuedCodeChallenge = parsed.searchParams.get('code_challenge') ?? '';
+          const redirectUri = parsed.searchParams.get('redirect_uri')!;
+          const state = parsed.searchParams.get('state')!;
+          void fetch(`${redirectUri}?code=auth_code_xyz&state=${encodeURIComponent(state)}`);
+        },
+      });
+
+      expect(creds.auth_mode).toBe('oauth');
+      expect(creds.access_token).toBe('jwt.initial.token');
+      expect(creds.refresh_token).toBe('rt_initial_1');
+      expect(loadCredentials(credsPath)?.client_id).toBe('cli_dyn_test_123');
+
+      // Now verify RemoteGuardEngine seamlessly refreshes on 401 and retries
+      const mandate = MandateSchema.parse({
+        mandate_id: 'mnd_test',
+        mode: 'control_plane',
+        control_plane: {
+          endpoint: serverUrl,
+          credentials_path: credsPath,
+        },
+        audit: {
+          path: path.join(dir, 'audit.jsonl'),
+          ledger_path: path.join(dir, 'ledger.db'),
+          signing_key_path: path.join(dir, 'ed25519.key'),
+          kill_switch_path: path.join(dir, 'KILL_SWITCH'),
+        },
+      });
+
+      const engine = new RemoteGuardEngine({ mandate });
+      const result = await engine.authorize({
+        classification: { toolName: 'spot_place_order', action: 'WRITE_ORDER', category: 'spot' },
+        intent: {
+          intent_id: 'int_1',
+          tool_name: 'spot_place_order',
+          category: 'spot',
+          instrument: 'BTC-USDT',
+          side: 'buy',
+          order_type: 'limit',
+          qty: 0.001,
+          limit_price: 90000,
+          notional_usd: 90,
+          raw_args: {},
+        },
+        snapshot: {
+          captured_at: new Date().toISOString(),
+          reference_price: 90000,
+          positions: [],
+          open_orders: [],
+          source: 'live_okx_mcp',
+        },
+      });
+
+      expect(result.allowed).toBe(true);
+      expect(refreshCount).toBe(1);
+      expect(authorizeCalls).toBe(2);
+      expect(loadCredentials(credsPath)?.access_token).toBe('jwt.refreshed.token');
+      expect(loadCredentials(credsPath)?.refresh_token).toBe('rt_rotated_2');
+
+      // Also verify BearerTokenProvider proactively refreshes near-expiry tokens
+      saveCredentials(
+        {
+          ...loadCredentials(credsPath)!,
+          refresh_token: 'rt_initial_1',
+          expires_at: Date.now() + 5_000,
+        },
+        credsPath
+      );
+      const provider = new BearerTokenProvider({ credentialsPath: credsPath });
+      const freshToken = await provider.getToken();
+      expect(freshToken).toBe('jwt.refreshed.token');
+      expect(refreshCount).toBe(2);
+    } finally {
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
+  });
+});
+
+describe('MCP client auto-detection, wrapping, and lossless uninstall', () => {
+  it('wraps existing okx-trade-mcp preserving flags and env, adds new clients, and restores cleanly', () => {
+    const fakeHome = mkTmpDir();
+    const manifestPath = path.join(fakeHome, '.a2m', 'setup-backups.json');
+
+    // Seed Cursor with an existing okx-trade-mcp entry + unrelated server
+    const cursorDir = path.join(fakeHome, '.cursor');
+    fs.mkdirSync(cursorDir, { recursive: true });
+    const cursorPath = path.join(cursorDir, 'mcp.json');
+    const originalCursor = {
+      mcpServers: {
+        github: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'] },
+        'okx-trade': {
+          command: 'npx',
+          args: ['-y', '@okx_ai/okx-trade-mcp', '--profile', 'live', '--modules', 'market,spot'],
+          env: { OKX_DEMO: '0' },
+        },
+      },
+    };
+    fs.writeFileSync(cursorPath, JSON.stringify(originalCursor, null, 2));
+
+    // Seed Claude Code (~/.claude.json) without an existing OKX entry
+    const claudeCodePath = path.join(fakeHome, '.claude.json');
+    fs.writeFileSync(claudeCodePath, JSON.stringify({ mcpServers: {} }, null, 2));
+
+    // Seed ~/.okx/config.toml to test profile name detection
+    fs.mkdirSync(path.join(fakeHome, '.okx'), { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeHome, '.okx', 'config.toml'),
+      '[profiles.demo]\napi_key = "not-read"\n[profiles.live]\napi_key = "not-read"\n'
+    );
+    expect(detectOkxProfiles(fakeHome)).toEqual(['demo', 'live']);
+
+    const detected = detectMcpClients(fakeHome, 'darwin');
+    const cursor = detected.find((c) => c.id === 'cursor')!;
+    const claudeCode = detected.find((c) => c.id === 'claude-code')!;
+
+    expect(cursor.existingOkxKey).toBe('okx-trade');
+    expect(cursor.alreadyGuarded).toBe(false);
+    expect(claudeCode.exists).toBe(true);
+    expect(claudeCode.existingOkxKey).toBeUndefined();
+
+    // Patch both clients
+    const r1 = patchMcpClient({ client: cursor, backupManifestPath: manifestPath });
+    const r2 = patchMcpClient({ client: claudeCode, defaultProfile: 'demo', backupManifestPath: manifestPath });
+    expect(r1.action).toBe('wrapped');
+    expect(r2.action).toBe('added');
+
+    const patchedCursor = JSON.parse(fs.readFileSync(cursorPath, 'utf8'));
+    expect(patchedCursor.mcpServers.github).toEqual(originalCursor.mcpServers.github);
+    expect(patchedCursor.mcpServers['okx-trade']).toEqual({
+      command: 'npx',
+      args: ['-y', '@a2m-protocol/okx-guard', '--profile', 'live', '--modules', 'market,spot'],
+      env: { OKX_DEMO: '0' },
+    });
+
+    const patchedClaude = JSON.parse(fs.readFileSync(claudeCodePath, 'utf8'));
+    expect(patchedClaude.mcpServers.okx).toEqual({
+      command: 'npx',
+      args: ['-y', '@a2m-protocol/okx-guard', '--profile', 'demo', '--modules', 'market,spot,swap,account'],
+    });
+
+    // Uninstall must restore exact original Cursor entry and remove added Claude Code entry
+    const uninstalled = uninstallMcpClients(manifestPath);
+    expect(uninstalled.restored).toHaveLength(2);
+    expect(JSON.parse(fs.readFileSync(cursorPath, 'utf8'))).toEqual(originalCursor);
+    expect(JSON.parse(fs.readFileSync(claudeCodePath, 'utf8'))).toEqual({ mcpServers: {} });
+  });
+});
+
+describe('Simplified passthrough CLI invocation & runtime mandate resolution', () => {
+  it('forwards OKX flags directly to @okx_ai/okx-trade-mcp while preserving wrap compatibility', () => {
+    const direct = parseProxyInvocation(['--profile', 'demo', '--modules', 'market,spot']);
+    expect(direct.downstreamCommand).toBe('npx');
+    expect(direct.downstreamArgs).toEqual([
+      '-y',
+      '@okx_ai/okx-trade-mcp',
+      '--profile',
+      'demo',
+      '--modules',
+      'market,spot',
+    ]);
+
+    const mixed = parseProxyInvocation(['--mandate', '/tmp/m.yaml', '--profile', 'live']);
+    expect(mixed.mandatePath).toBe('/tmp/m.yaml');
+    expect(mixed.downstreamCommand).toBe('npx');
+    expect(mixed.downstreamArgs).toEqual(['-y', '@okx_ai/okx-trade-mcp', '--profile', 'live']);
+
+    const legacyWrap = parseProxyInvocation([
+      'wrap',
+      '--endpoint',
+      'https://api.finaiway.com',
+      '--token',
+      'tok_123',
+      '--',
+      'node',
+      'custom.js',
+      '--demo',
+    ]);
+    expect(legacyWrap.endpoint).toBe('https://api.finaiway.com');
+    expect(legacyWrap.token).toBe('tok_123');
+    expect(legacyWrap.downstreamCommand).toBe('node');
+    expect(legacyWrap.downstreamArgs).toEqual(['custom.js', '--demo']);
+  });
+
+  it('auto-resolves control_plane mandate from ~/.a2m/credentials.json when no mandate.yaml exists', () => {
+    const dir = mkTmpDir();
+    const credsPath = path.join(dir, 'credentials.json');
+    saveCredentials(
+      {
+        endpoint: 'https://api.finaiway.com',
+        auth_mode: 'oauth',
+        access_token: 'jwt.a.b',
+        updated_at: new Date().toISOString(),
+      },
+      credsPath
+    );
+
+    const mandate = resolveRuntimeMandate({
+      credentialsPath: credsPath,
+      defaultMandatePath: path.join(dir, 'nonexistent.yaml'),
+      env: {},
+    });
+    expect(mandate.mode).toBe('control_plane');
+    expect(mandate.control_plane?.endpoint).toBe('https://api.finaiway.com');
+    expect(mandate.control_plane?.credentials_path).toBe(credsPath);
+  });
+});

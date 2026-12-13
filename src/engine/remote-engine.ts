@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { BearerTokenProvider } from '../auth/oauth.js';
 import type { MandateConfig } from '../config/mandate-schema.js';
 import type { ToolClassification } from '../proxy/tool-classifier.js';
 import { AuditLog } from '../trust/audit-log.js';
@@ -8,6 +9,8 @@ import type { AccountSnapshot, Decision, OrderIntent, SignedDecision, VenueRecei
 
 interface ControlPlaneAuthorizeResponse {
   status: string;
+  approval_id?: string;
+  decision_id?: string;
   decision?: {
     decision: Record<string, unknown>;
     signature: string;
@@ -27,14 +30,77 @@ export class RemoteGuardEngine implements GuardEngine {
   private readonly mandate: MandateConfig;
   private readonly signer: Ed25519Signer;
   private readonly auditLog: AuditLog;
+  private readonly tokenProvider: BearerTokenProvider;
+  private readonly fetchImpl: typeof fetch;
 
-  constructor(params: { mandate: MandateConfig; signer?: Ed25519Signer; auditLog?: AuditLog }) {
+  constructor(params: {
+    mandate: MandateConfig;
+    signer?: Ed25519Signer;
+    auditLog?: AuditLog;
+    tokenProvider?: BearerTokenProvider;
+    fetchImpl?: typeof fetch;
+  }) {
     if (!params.mandate.control_plane) {
-      throw new Error('RemoteGuardEngine requires mandate.control_plane configuration (endpoint + agent_token)');
+      throw new Error('RemoteGuardEngine requires mandate.control_plane configuration (endpoint)');
     }
     this.mandate = params.mandate;
     this.signer = params.signer ?? Ed25519Signer.loadOrCreate(params.mandate.audit.signing_key_path);
     this.auditLog = params.auditLog ?? new AuditLog(params.mandate.audit.path);
+    this.fetchImpl = params.fetchImpl ?? fetch;
+    this.tokenProvider =
+      params.tokenProvider ??
+      new BearerTokenProvider({
+        staticToken: params.mandate.control_plane.agent_token,
+        credentialsPath: params.mandate.control_plane.credentials_path,
+        fetchImpl: this.fetchImpl,
+      });
+  }
+
+  private async authedFetch(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+    const attempt = async (forceRefresh: boolean): Promise<Response> => {
+      const token = await this.tokenProvider.getToken(forceRefresh);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await this.fetchImpl(url, {
+          ...init,
+          headers: {
+            ...(init.headers as Record<string, string> | undefined),
+            authorization: `Bearer ${token}`,
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const first = await attempt(false);
+    if (first.status === 401 && this.tokenProvider.canRefresh()) {
+      return await attempt(true);
+    }
+    return first;
+  }
+
+  private async pollPendingDecision(
+    baseUrl: string,
+    decisionId: string,
+    timeoutMs: number
+  ): Promise<ControlPlaneAuthorizeResponse | null> {
+    const deadline = Date.now() + this.mandate.approvals.timeout_seconds * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const res = await this.authedFetch(
+        `${baseUrl}/v2/finn/decisions/${encodeURIComponent(decisionId)}`,
+        { method: 'GET', headers: { accept: 'application/json' } },
+        timeoutMs
+      );
+      if (!res.ok) continue;
+      const polled = (await res.json()) as ControlPlaneAuthorizeResponse;
+      const verdict = String(polled.decision?.decision?.verdict ?? polled.status ?? '');
+      if (verdict !== 'PENDING_APPROVAL') return polled;
+    }
+    return null;
   }
 
   private snapshotSummary(snapshot: AccountSnapshot) {
@@ -195,22 +261,40 @@ export class RemoteGuardEngine implements GuardEngine {
     };
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), cp.timeout_ms);
-      const res = await fetch(`${baseUrl}/v2/finn/authorize`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${cp.agent_token}`,
+      const res = await this.authedFetch(
+        `${baseUrl}/v2/finn/authorize`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
+        cp.timeout_ms
+      );
 
-      const data = (await res.json()) as ControlPlaneAuthorizeResponse;
-      const remoteDecision = data.decision?.decision;
-      const verdict = String(remoteDecision?.verdict ?? (res.ok ? 'ACCEPT' : 'REJECT'));
+      let data = (await res.json()) as ControlPlaneAuthorizeResponse;
+      let remoteDecision = data.decision?.decision;
+      let verdict = String(remoteDecision?.verdict ?? data.status ?? (res.ok ? 'ACCEPT' : 'REJECT'));
+
+      if (res.ok && verdict === 'PENDING_APPROVAL') {
+        const decisionId = String(remoteDecision?.decision_id ?? data.decision_id ?? '');
+        if (decisionId) {
+          const polled = await this.pollPendingDecision(baseUrl, decisionId, cp.timeout_ms);
+          if (polled) {
+            data = polled;
+            remoteDecision = data.decision?.decision;
+            verdict = String(remoteDecision?.verdict ?? data.status ?? 'REJECT');
+          } else {
+            return this.localDecision(
+              intent,
+              snapshot,
+              'REJECT',
+              'A2M_APPROVAL_TIMEOUT',
+              `Human approval timed out after ${this.mandate.approvals.timeout_seconds}s (decision ${decisionId})`,
+              'a2m_finn_service'
+            );
+          }
+        }
+      }
 
       if (!res.ok || (verdict !== 'ACCEPT' && verdict !== 'RESIZE' && verdict !== 'CHECK_PASS')) {
         const code = String(remoteDecision?.code ?? data.error?.code ?? 'A2M_UNAVAILABLE');
@@ -284,23 +368,24 @@ export class RemoteGuardEngine implements GuardEngine {
     const baseUrl = cp.endpoint.replace(/\/+$/, '');
 
     try {
-      await fetch(`${baseUrl}/v2/finn/execution-reports`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${cp.agent_token}`,
+      await this.authedFetch(
+        `${baseUrl}/v2/finn/execution-reports`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            event_id: `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+            type: params.receipt.ok ? 'order_accepted' : 'order_rejected',
+            client_order_id: clOrdId,
+            venue_order_id: params.receipt.venue_order_id ?? '',
+            account_key: acctKey,
+            state: params.receipt.ok ? 'working' : 'rejected',
+            reason: params.receipt.error,
+            occurred_at: new Date().toISOString(),
+          }),
         },
-        body: JSON.stringify({
-          event_id: `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
-          type: params.receipt.ok ? 'order_accepted' : 'order_rejected',
-          client_order_id: clOrdId,
-          venue_order_id: params.receipt.venue_order_id ?? '',
-          account_key: acctKey,
-          state: params.receipt.ok ? 'working' : 'rejected',
-          reason: params.receipt.error,
-          occurred_at: new Date().toISOString(),
-        }),
-      });
+        cp.timeout_ms
+      );
     } catch {
       // Local Ed25519 audit log already captured the authoritative receipt.
     }

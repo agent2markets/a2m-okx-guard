@@ -1,4 +1,32 @@
+export {
+  DEFAULT_A2M_ENDPOINT,
+  DEFAULT_CREDENTIALS_PATH,
+  deleteCredentials,
+  loadCredentials,
+  saveCredentials,
+  StoredCredentialsSchema,
+  type StoredCredentials,
+} from './auth/credentials.js';
+export {
+  BearerTokenProvider,
+  createPkcePair,
+  discoverOAuthEndpoints,
+  loginWithOAuth,
+  refreshStoredOAuthToken,
+  registerPublicClient,
+} from './auth/oauth.js';
+export { parseProxyInvocation, resolveRuntimeMandate } from './cli-args.js';
 export { loadMandate, MandateSchema, matchInstrumentPattern, type MandateConfig } from './config/mandate-schema.js';
+export {
+  buildGuardedMcpEntry,
+  detectMcpClients,
+  extractOkxFlagsFromEntry,
+  patchMcpClient,
+  uninstallMcpClients,
+  type DetectedMcpClient,
+  type McpClientId,
+} from './setup/clients.js';
+export { detectOkxProfiles, renderMandateYaml, runSetupWizard, type RiskPreset } from './setup/wizard.js';
 export { evaluateDeterministicRules, estimateIntentNotionalUsd } from './engine/rules.js';
 export { LocalGuardEngine, type GuardEngine, type AuthorizationResult } from './engine/local-engine.js';
 export { RemoteGuardEngine } from './engine/remote-engine.js';

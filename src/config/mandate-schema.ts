@@ -25,7 +25,8 @@ export const MandateSchema = z.object({
   control_plane: z
     .object({
       endpoint: z.string().url(),
-      agent_token: z.string().min(1),
+      agent_token: z.string().min(1).optional(),
+      credentials_path: z.string().default('~/.a2m/credentials.json'),
       timeout_ms: z.number().int().positive().default(5000),
       fallback_policy: z.literal('fail_closed').default('fail_closed'),
     })
@@ -99,6 +100,12 @@ export function loadMandate(filePath: string): MandateConfig {
 
   return {
     ...config,
+    control_plane: config.control_plane
+      ? {
+          ...config.control_plane,
+          credentials_path: expandHome(config.control_plane.credentials_path),
+        }
+      : undefined,
     audit: {
       path: expandHome(config.audit.path),
       ledger_path: expandHome(config.audit.ledger_path),
