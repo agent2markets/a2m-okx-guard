@@ -1,3 +1,5 @@
+import type { SignedDecision as ProtocolSignedDecision } from '@a2m-protocol/sdk';
+
 export type Verdict = 'ACCEPT' | 'RESIZE' | 'REJECT' | 'PENDING_APPROVAL';
 
 export type EnforcementMode = 'client_hook' | 'external_oms' | 'custodial_fairx' | 'venue_verified';
@@ -147,5 +149,6 @@ export interface AuditEntry {
     source: string;
   };
   signed_decision: SignedDecision;
+  server_signed_decision?: ProtocolSignedDecision;
   venue_receipt?: VenueReceipt;
 }

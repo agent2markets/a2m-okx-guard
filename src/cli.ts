@@ -22,7 +22,7 @@ import { renderMandateYaml, runSetupWizard, type RiskPreset } from './setup/wiza
 import { Ed25519Signer } from './trust/signer.js';
 import { verifyAuditLog } from './trust/verifier.js';
 
-const PACKAGE_VERSION = '1.1.1';
+const PACKAGE_VERSION = '1.2.0';
 
 function printUsage(): void {
   console.error(`@a2m-protocol/okx-guard v${PACKAGE_VERSION} — A2M v0.4 Pre-Trade Safety & Audit Guard for OKX Agent Trade Kit
@@ -230,12 +230,22 @@ async function main(): Promise<void> {
     const killActive = fs.existsSync(mandate.audit.kill_switch_path);
 
     if (mandate.mode === 'control_plane') {
+      const ep = mandate.control_plane?.endpoint ?? DEFAULT_A2M_ENDPOINT;
+      let isFinaiWay = false;
+      try {
+        const host = new URL(ep).hostname.toLowerCase();
+        isFinaiWay = host === 'finaiway.com' || host.endsWith('.finaiway.com');
+      } catch {
+        isFinaiWay = false;
+      }
       console.log(
         JSON.stringify(
           {
             mode: 'control_plane',
-            endpoint: mandate.control_plane?.endpoint,
-            mandate_source: 'a2m_control_plane (manage rules at https://app.finaiway.com/mandates)',
+            endpoint: ep,
+            mandate_source: isFinaiWay
+              ? 'a2m_control_plane (manage rules at https://app.finaiway.com/mandates)'
+              : `a2m_control_plane (${ep})`,
             auth: creds
               ? {
                   mode: creds.auth_mode,

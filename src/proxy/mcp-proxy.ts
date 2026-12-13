@@ -94,7 +94,7 @@ export async function startOkxGuardProxy(options: ProxyOptions): Promise<{ close
   });
 
   const downstreamClient = new Client(
-    { name: '@a2m-protocol/okx-guard-client', version: '1.1.1' },
+    { name: '@a2m-protocol/okx-guard-client', version: '1.2.0' },
     { capabilities: {} }
   );
   await downstreamClient.connect(clientTransport);
@@ -104,7 +104,7 @@ export async function startOkxGuardProxy(options: ProxyOptions): Promise<{ close
 
   // 2. Expose upstream MCP Server to AI client (Claude Code / Cursor / OpenClaw)
   const upstreamServer = new Server(
-    { name: '@a2m-protocol/okx-guard', version: '1.1.1' },
+    { name: '@a2m-protocol/okx-guard', version: '1.2.0' },
     { capabilities: { tools: {} } }
   );
 

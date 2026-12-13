@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { signDecision, type Decision as ProtocolDecision } from '@a2m-protocol/core';
 import { loadCredentials, saveCredentials } from '../../src/auth/credentials.js';
 import { BearerTokenProvider, loginWithOAuth } from '../../src/auth/oauth.js';
 import { parseProxyInvocation, resolveRuntimeMandate } from '../../src/cli-args.js';
@@ -32,14 +33,77 @@ afterEach(() => {
 });
 
 describe('OAuth PKCE + DCR login and automatic refresh', () => {
-  it('completes discovery, dynamic client registration, PKCE exchange, and auto-refresh on 401', async () => {
+  it('completes discovery, DCR, PKCE, 401 refresh, Ed25519 verify, approval polling, and order_acked reporting', async () => {
     const dir = mkTmpDir();
     const credsPath = path.join(dir, 'credentials.json');
+
+    const kp = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+    const pubHex = Buffer.from(await crypto.subtle.exportKey('raw', kp.publicKey)).toString('hex');
+    const keyId = pubHex.slice(0, 16);
+
+    const makeSignedDecision = async (overrides: Partial<ProtocolDecision>) => {
+      const base: ProtocolDecision = {
+        schema_version: 2,
+        key_id: keyId,
+        decision_id: 'dec_refreshed_ok',
+        intent_id: 'int_1',
+        verdict: 'ACCEPT',
+        enforcement: 'client_hook',
+        tenant_id: 'tnt_test',
+        user_id: 'usr_test',
+        agent_id: 'agt_test',
+        mandate_id: 'mnd_srv_1',
+        mandate_version: 1,
+        account_id: 'external:agt_test',
+        account_key: { venue: 'okx', environment: 'paper', account_ref: 'external:agt_test' },
+        client_order_id: 'cl_1',
+        instrument: 'BTC-USDT',
+        asset_class: 'crypto',
+        product_class: 'spot',
+        currency: 'USDT',
+        side: 'buy',
+        qty: '0.001',
+        notional: '90',
+        order_type: 'limit',
+        limit_price: '90000',
+        time_in_force: 'gtc',
+        trading_session: 'continuous',
+        order_class: 'simple',
+        reduce_only: false,
+        leverage: '1',
+        margin_mode: 'cash',
+        reference_price: '90000',
+        price_collar_bps: 300,
+        reserved_notional: '90',
+        issued_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        ...overrides,
+      };
+      return await signDecision(base, kp.privateKey);
+    };
+
+    const signedAccept = await makeSignedDecision({});
+    const signedPending = await makeSignedDecision({
+      decision_id: 'dec_pending_1',
+      intent_id: 'int_approval_1',
+      verdict: 'PENDING_APPROVAL',
+      approval_id: 'apr_test_1',
+    });
+    const signedAfterApproval = await makeSignedDecision({
+      decision_id: 'dec_approved_2',
+      intent_id: 'int_approval_1',
+      verdict: 'ACCEPT',
+      client_order_id: 'cl_approved_2',
+    });
+    const signedTampered = structuredClone(signedAccept);
+    signedTampered.decision.decision_id = 'dec_tampered';
 
     let registeredRedirect = '';
     let issuedCodeChallenge = '';
     let refreshCount = 0;
     let authorizeCalls = 0;
+    let approvalPolls = 0;
+    const reportedEvents: Array<Record<string, unknown>> = [];
     let serverUrl = '';
 
     const mockServer = http.createServer(async (req, res) => {
@@ -123,6 +187,11 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
           return;
         }
       }
+      if (url.pathname === '/v2/trust/keys' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ keys: [{ key_id: keyId, algorithm: 'Ed25519', public_key: pubHex }] }));
+        return;
+      }
       if (url.pathname === '/v2/finn/authorize' && req.method === 'POST') {
         authorizeCalls++;
         if (req.headers.authorization === 'Bearer jwt.initial.token') {
@@ -131,22 +200,47 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
           return;
         }
         expect(req.headers.authorization).toBe('Bearer jwt.refreshed.token');
+        const body = JSON.parse(await readBody()) as { intent: { intent_id: string } };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (body.intent.intent_id === 'int_approval_1') {
+          res.end(JSON.stringify({ status: 'pending_approval', decision: signedPending }));
+          return;
+        }
+        if (body.intent.intent_id === 'int_tampered') {
+          res.end(JSON.stringify({ status: 'approved', decision: signedTampered }));
+          return;
+        }
+        res.end(JSON.stringify({ status: 'approved', decision: signedAccept }));
+        return;
+      }
+      if (url.pathname === '/v2/finn/approvals/apr_test_1' && req.method === 'GET') {
+        approvalPolls++;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            status: 'ACCEPT',
-            decision: {
-              decision: {
-                decision_id: 'dec_refreshed_ok',
-                verdict: 'ACCEPT',
-                mandate_id: 'mnd_srv_1',
-                client_order_id: 'cl_1',
-                account_key: { venue: 'okx', environment: 'demo', account_ref: 'ext:okx' },
-              },
-              signature: 'sig',
+            approval: {
+              id: 'apr_test_1',
+              tenant_id: 'tnt_test',
+              agent_id: 'agt_test',
+              status: approvalPolls >= 2 ? 'approved' : 'pending',
+              decision_id: approvalPolls >= 2 ? 'dec_approved_2' : 'dec_pending_1',
+              created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 60_000).toISOString(),
             },
           })
         );
+        return;
+      }
+      if (url.pathname === '/v2/finn/decisions/dec_approved_2' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ decision: signedAfterApproval }));
+        return;
+      }
+      if (url.pathname === '/v2/finn/execution-reports' && req.method === 'POST') {
+        const body = JSON.parse(await readBody()) as Record<string, unknown>;
+        reportedEvents.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ accepted: true, event_id: body.event_id }));
         return;
       }
 
@@ -164,7 +258,6 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
         credentialsPath: credsPath,
         openBrowser: false,
         onAuthorizeUrl: (authorizeUrl) => {
-          // Simulate the user completing browser sign-in and auth server redirecting back to 127.0.0.1 callback
           const parsed = new URL(authorizeUrl);
           issuedCodeChallenge = parsed.searchParams.get('code_challenge') ?? '';
           const redirectUri = parsed.searchParams.get('redirect_uri')!;
@@ -178,7 +271,7 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
       expect(creds.refresh_token).toBe('rt_initial_1');
       expect(loadCredentials(credsPath)?.client_id).toBe('cli_dyn_test_123');
 
-      // Now verify RemoteGuardEngine seamlessly refreshes on 401 and retries
+      const auditPath = path.join(dir, 'audit.jsonl');
       const mandate = MandateSchema.parse({
         mandate_id: 'mnd_test',
         mode: 'control_plane',
@@ -187,35 +280,39 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
           credentials_path: credsPath,
         },
         audit: {
-          path: path.join(dir, 'audit.jsonl'),
+          path: auditPath,
           ledger_path: path.join(dir, 'ledger.db'),
           signing_key_path: path.join(dir, 'ed25519.key'),
           kill_switch_path: path.join(dir, 'KILL_SWITCH'),
         },
       });
 
-      const engine = new RemoteGuardEngine({ mandate });
+      const engine = new RemoteGuardEngine({ mandate, pollIntervalMs: 10 });
+      const baseIntent = {
+        intent_id: 'int_1',
+        tool_name: 'spot_place_order',
+        category: 'spot' as const,
+        instrument: 'BTC-USDT',
+        side: 'buy' as const,
+        order_type: 'limit' as const,
+        qty: 0.001,
+        limit_price: 90000,
+        notional_usd: 90,
+        raw_args: {},
+      };
+      const baseSnapshot = {
+        captured_at: new Date().toISOString(),
+        reference_price: 90000,
+        positions: [],
+        open_orders: [],
+        source: 'downstream_mcp' as const,
+      };
+
+      // 1. 401 triggers refresh + retry, verifies real Ed25519 signature, reports order_acked + preserves server_signed_decision
       const result = await engine.authorize({
         classification: { toolName: 'spot_place_order', action: 'WRITE_ORDER', category: 'spot' },
-        intent: {
-          intent_id: 'int_1',
-          tool_name: 'spot_place_order',
-          category: 'spot',
-          instrument: 'BTC-USDT',
-          side: 'buy',
-          order_type: 'limit',
-          qty: 0.001,
-          limit_price: 90000,
-          notional_usd: 90,
-          raw_args: {},
-        },
-        snapshot: {
-          captured_at: new Date().toISOString(),
-          reference_price: 90000,
-          positions: [],
-          open_orders: [],
-          source: 'live_okx_mcp',
-        },
+        intent: baseIntent,
+        snapshot: baseSnapshot,
       });
 
       expect(result.allowed).toBe(true);
@@ -224,7 +321,43 @@ describe('OAuth PKCE + DCR login and automatic refresh', () => {
       expect(loadCredentials(credsPath)?.access_token).toBe('jwt.refreshed.token');
       expect(loadCredentials(credsPath)?.refresh_token).toBe('rt_rotated_2');
 
-      // Also verify BearerTokenProvider proactively refreshes near-expiry tokens
+      await engine.recordOutcome({
+        intent: baseIntent,
+        snapshot: baseSnapshot,
+        signedDecision: result.signedDecision,
+        receipt: { forwarded: true, ok: true, venue_order_id: 'okx_ord_99', executed_at: new Date().toISOString() },
+      });
+
+      expect(reportedEvents).toHaveLength(1);
+      expect(reportedEvents[0].type).toBe('order_acked');
+      expect(reportedEvents[0].venue_ts).toBeTruthy();
+      expect(reportedEvents[0].received_at).toBeTruthy();
+      expect(reportedEvents[0].occurred_at).toBeUndefined();
+
+      const auditEntry = JSON.parse(fs.readFileSync(auditPath, 'utf8').trim().split('\n')[0]);
+      expect(auditEntry.server_signed_decision.signature).toBe(signedAccept.signature);
+
+      // 2. Tampered server signature fails closed with A2M_INVALID_SIGNATURE
+      const tamperedRes = await engine.authorize({
+        classification: { toolName: 'spot_place_order', action: 'WRITE_ORDER', category: 'spot' },
+        intent: { ...baseIntent, intent_id: 'int_tampered' },
+        snapshot: baseSnapshot,
+      });
+      expect(tamperedRes.allowed).toBe(false);
+      expect(tamperedRes.signedDecision.decision.code).toBe('A2M_INVALID_SIGNATURE');
+
+      // 3. PENDING_APPROVAL polls GET /v2/finn/approvals/{id} -> GET /v2/finn/decisions/{new_id}
+      const approvedRes = await engine.authorize({
+        classification: { toolName: 'spot_place_order', action: 'WRITE_ORDER', category: 'spot' },
+        intent: { ...baseIntent, intent_id: 'int_approval_1' },
+        snapshot: baseSnapshot,
+      });
+      expect(approvedRes.allowed).toBe(true);
+      expect(approvalPolls).toBe(2);
+      expect(approvedRes.signedDecision.decision.decision_id).toBe('dec_approved_2');
+      expect(approvedRes.signedDecision.decision.client_order_id).toBe('cl_approved_2');
+
+      // 4. BearerTokenProvider proactively refreshes near-expiry tokens
       saveCredentials(
         {
           ...loadCredentials(credsPath)!,

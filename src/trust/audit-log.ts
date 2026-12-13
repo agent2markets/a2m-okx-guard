@@ -31,6 +31,7 @@ export class AuditLog {
     intent: OrderIntent;
     snapshot_summary: AuditEntry['snapshot_summary'];
     signed_decision: SignedDecision;
+    server_signed_decision?: AuditEntry['server_signed_decision'];
     venue_receipt?: VenueReceipt;
   }): AuditEntry {
     const seq = this.seq + 1;
@@ -43,6 +44,7 @@ export class AuditLog {
       intent: params.intent,
       snapshot_summary: params.snapshot_summary,
       signed_decision: params.signed_decision,
+      ...(params.server_signed_decision ? { server_signed_decision: params.server_signed_decision } : {}),
       venue_receipt: params.venue_receipt,
     };
     const entry_hash = sha256Hex(canonicalJson(unsignedBody));
